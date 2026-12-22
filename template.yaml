@@ -1,0 +1,509 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Intelligent Code Documentation Generator using Claude API.
+  Sync path POST /generate-docs (Phase 1, kept as the "before") and, from Feature 3, the async
+  path POST /jobs -> SQS -> worker -> Jobs table, GET /jobs/{job_id}.
+
+Globals:
+  Function:
+    Timeout: 300
+    MemorySize: 512
+    Runtime: python3.13
+
+Parameters:
+  AnthropicApiKey:
+    Type: String
+    NoEcho: true
+    Description: Anthropic API Key for Claude
+  MaxRetries:
+    Type: Number
+    Default: 2
+    MinValue: 0
+    MaxValue: 10
+    Description: SDK retries for the Claude call on 408/409/429/5xx and connection errors (Feature 2)
+  ClaudeTimeout:
+    Type: Number
+    Default: 120
+    MinValue: 10
+    MaxValue: 600
+    Description: Seconds per Claude attempt (SDK timeout), SYNC function. Keep (MaxRetries + 1) x this near the function Timeout (300)
+  # --- Feature 3: async worker -------------------------------------------------------
+  MaxConcurrency:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    MaxValue: 1000
+    Description: >-
+      Most worker Lambdas running at once (SQS event source ScalingConfig.MaximumConcurrency; AWS minimum 2).
+      The account limit (10 today) is shared with submit, status and the sync function: keep this at 5-6 or less until the quota rises
+  WorkerMaxTokens:
+    Type: Number
+    Default: 16000
+    MinValue: 1024
+    MaxValue: 64000
+    Description: >-
+      max_tokens for the worker's Claude call. Above ~16K, raise WorkerClaudeTimeout (~110-160 output tokens/s);
+      far above, a single non-streaming call no longer fits in the 15-minute Lambda limit
+  WorkerClaudeTimeout:
+    Type: Number
+    Default: 180
+    MinValue: 10
+    MaxValue: 800
+    Description: Seconds per Claude attempt in the worker. 16K tokens take ~105-145 s
+  WorkerTimeout:
+    Type: Number
+    Default: 600
+    MinValue: 60
+    MaxValue: 900
+    Description: Worker Lambda timeout. Must be >= (MaxRetries + 1) x WorkerClaudeTimeout (+ backoff), e.g. 3 x 180 = 540
+  QueueVisibilityTimeout:
+    Type: Number
+    Default: 3600
+    MinValue: 60
+    MaxValue: 43200
+    Description: >-
+      Seconds a received message stays hidden from other workers. AWS guidance: at least 6 x WorkerTimeout
+      (6 x 600 = 3600). Too short = a slow job is handed to a second worker and paid twice
+  MaxReceiveCount:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 1000
+    Description: Deliveries of one message before SQS moves it to the dead-letter queue
+  RetryDelaySeconds:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    MaxValue: 3600
+    Description: >-
+      After a transient failure the worker makes the message visible again after this x receive count
+      (60 s, 120 s), instead of waiting out QueueVisibilityTimeout
+
+Resources:
+  # DynamoDB Table for storing cost tracking data
+  CostTrackingTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: CodeDocCostTracking
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: request_id
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: request_id
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      Tags:
+        - Key: Application
+          Value: CodeDocGenerator
+
+  # Feature 1: result cache. Key = sha256(code):model:prompt_version.
+  # TTL (expires_at, epoch seconds) is housekeeping only; correctness comes from the key.
+  DocCacheTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: DocCache
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: cache_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: cache_key
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      Tags:
+        - Key: Application
+          Value: CodeDocGenerator
+
+  # Feature 3: one item per async job (status QUEUED -> RUNNING -> DONE / FAILED + result).
+  # No TableName: CloudFormation names it, so two stacks can't clash. TTL deletes old jobs.
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: job_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: job_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      Tags:
+        - Key: Application
+          Value: CodeDocGenerator
+
+  # Feature 3: messages that failed MaxReceiveCount times end up here, to be looked at by hand.
+  JobsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600   # 14 days, the maximum
+      Tags:
+        - Key: Application
+          Value: CodeDocGenerator
+
+  # Feature 3: the buffer between submit and worker. Messages carry {job_id, code} (code inline: up to 1 MiB).
+  JobsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: !Ref QueueVisibilityTimeout
+      MaximumMessageSize: 1048576       # 1 MiB, the SQS maximum since 2025-08-04
+      MessageRetentionPeriod: 345600    # 4 days (the default)
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobsDeadLetterQueue.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+      Tags:
+        - Key: Application
+          Value: CodeDocGenerator
+
+  # IAM Role for Cost Tracking Lambda Functions
+  CostTrackingFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBWriteAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt CostTrackingTable.Arn
+              # Feature 1: read and write the doc cache (nothing else)
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !GetAtt DocCacheTable.Arn
+
+  # Lambda Function for generating documentation with DynamoDB cost tracking
+  CodeDocGeneratorFunctionWithDynamoDB:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: app.lambda_handler
+      Role: !GetAtt CostTrackingFunctionRole.Arn
+      Environment:
+        Variables:
+          ANTHROPIC_API_KEY: !Ref AnthropicApiKey
+          COST_TRACKING_TABLE: !Ref CostTrackingTable
+          DOC_CACHE_TABLE: !Ref DocCacheTable
+          MAX_RETRIES: !Ref MaxRetries
+          CLAUDE_TIMEOUT: !Ref ClaudeTimeout
+      Events:
+        GenerateDoc:
+          Type: Api
+          Properties:
+            Path: /generate-docs
+            Method: post
+            RestApiId: !Ref CodeDocApi
+
+  # IAM Role for GetCosts Lambda Function
+  GetCostsFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBReadAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:GetItem
+                Resource: !GetAtt CostTrackingTable.Arn
+
+  # Lambda Function for retrieving cost data
+  GetCostsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: get_costs.lambda_handler
+      Role: !GetAtt GetCostsFunctionRole.Arn
+      Environment:
+        Variables:
+          COST_TRACKING_TABLE: !Ref CostTrackingTable
+      Events:
+        GetCosts:
+          Type: Api
+          Properties:
+            Path: /costs
+            Method: get
+            RestApiId: !Ref CodeDocApi
+        GetCostsSummary:
+          Type: Api
+          Properties:
+            Path: /costs/summary
+            Method: get
+            RestApiId: !Ref CodeDocApi
+
+  # --- Feature 3: async path ------------------------------------------------------------
+  # Each function gets only what it uses (least privilege).
+
+  SubmitFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SubmitAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow   # cache lookup only; the worker writes the cache
+                Action: dynamodb:GetItem
+                Resource: !GetAtt DocCacheTable.Arn
+              - Effect: Allow   # create the job; mark it FAILED if SendMessage fails
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt JobsTable.Arn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt JobsQueue.Arn
+
+  WorkerFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: WorkerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !GetAtt DocCacheTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt JobsTable.Arn
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt CostTrackingTable.Arn
+              # The event source mapping polls with the function's role. ChangeMessageVisibility
+              # is also used by the worker itself to schedule retries (RetryDelaySeconds).
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt JobsQueue.Arn
+
+  StatusFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: StatusAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt JobsTable.Arn
+
+  # POST /jobs: cache check, job QUEUED, SendMessage, 202. No anthropic import, so a short timeout.
+  SubmitFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: submit.handler
+      Timeout: 10
+      Role: !GetAtt SubmitFunctionRole.Arn
+      Environment:
+        Variables:
+          DOC_CACHE_TABLE: !Ref DocCacheTable
+          JOBS_TABLE: !Ref JobsTable
+          JOBS_QUEUE_URL: !Ref JobsQueue
+      Events:
+        SubmitJob:
+          Type: Api
+          Properties:
+            Path: /jobs
+            Method: post
+            RestApiId: !Ref CodeDocApi
+
+  # SQS -> Claude -> Jobs table. Never more than MaxConcurrency copies at once.
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: worker.handler
+      Timeout: !Ref WorkerTimeout
+      Role: !GetAtt WorkerFunctionRole.Arn
+      Environment:
+        Variables:
+          ANTHROPIC_API_KEY: !Ref AnthropicApiKey
+          COST_TRACKING_TABLE: !Ref CostTrackingTable
+          DOC_CACHE_TABLE: !Ref DocCacheTable
+          JOBS_TABLE: !Ref JobsTable
+          JOBS_QUEUE_URL: !Ref JobsQueue
+          MAX_RETRIES: !Ref MaxRetries
+          CLAUDE_TIMEOUT: !Ref WorkerClaudeTimeout
+          MAX_TOKENS: !Ref WorkerMaxTokens
+          MAX_RECEIVE_COUNT: !Ref MaxReceiveCount
+          RETRY_DELAY_SECONDS: !Ref RetryDelaySeconds
+      Events:
+        JobsQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt JobsQueue.Arn
+            BatchSize: 1
+            ScalingConfig:
+              MaximumConcurrency: !Ref MaxConcurrency
+
+  # GET /jobs/{job_id}: one GetItem on the Jobs table.
+  StatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: status.handler
+      Timeout: 10
+      Role: !GetAtt StatusFunctionRole.Arn
+      Environment:
+        Variables:
+          JOBS_TABLE: !Ref JobsTable
+      Events:
+        GetJob:
+          Type: Api
+          Properties:
+            Path: /jobs/{job_id}
+            Method: get
+            RestApiId: !Ref CodeDocApi
+
+  # API Gateway
+  CodeDocApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      Cors:
+        AllowMethods: "'GET, POST, OPTIONS'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+        AllowOrigin: "'*'"
+
+Outputs:
+  CodeDocApiUrl:
+    Description: API Gateway endpoint URL for Code Documentation Generator
+    Value: !Sub 'https://${CodeDocApi}.execute-api.${AWS::Region}.amazonaws.com/prod/generate-docs'
+  
+  GetCostsApiUrl:
+    Description: API Gateway endpoint URL for retrieving costs
+    Value: !Sub 'https://${CodeDocApi}.execute-api.${AWS::Region}.amazonaws.com/prod/costs'
+  
+  GetCostsSummaryApiUrl:
+    Description: API Gateway endpoint URL for cost summary
+    Value: !Sub 'https://${CodeDocApi}.execute-api.${AWS::Region}.amazonaws.com/prod/costs/summary'
+  
+  CodeDocGeneratorFunctionArn:
+    Description: Lambda Function ARN for Doc Generator
+    Value: !GetAtt CodeDocGeneratorFunctionWithDynamoDB.Arn
+  
+  GetCostsFunctionArn:
+    Description: Lambda Function ARN for Get Costs
+    Value: !GetAtt GetCostsFunction.Arn
+  
+  CostTrackingTableName:
+    Description: DynamoDB Table Name for Cost Tracking
+    Value: !Ref CostTrackingTable
+  
+  DocCacheTableName:
+    Description: DynamoDB Table Name for the documentation cache (Feature 1)
+    Value: !Ref DocCacheTable
+
+  # Feature 3
+  JobsApiUrl:
+    Description: POST code here (async). Answers 202 + job_id, or 200 + docs on a cache hit
+    Value: !Sub 'https://${CodeDocApi}.execute-api.${AWS::Region}.amazonaws.com/prod/jobs'
+
+  JobStatusUrlPrefix:
+    Description: GET <this>/<job_id> for a job's status and result
+    Value: !Sub 'https://${CodeDocApi}.execute-api.${AWS::Region}.amazonaws.com/prod/jobs/'
+
+  JobsQueueUrl:
+    Description: SQS queue between submit and worker (send a bad message here for the DLQ demo)
+    Value: !Ref JobsQueue
+
+  JobsDeadLetterQueueUrl:
+    Description: Messages that failed MaxReceiveCount times
+    Value: !Ref JobsDeadLetterQueue
+
+  JobsTableName:
+    Description: DynamoDB table with one item per async job
+    Value: !Ref JobsTable
+
+  SubmitFunctionName:
+    Description: For logs (/aws/lambda/<name>)
+    Value: !Ref SubmitFunction
+
+  WorkerFunctionName:
+    Description: For logs (/aws/lambda/<name>)
+    Value: !Ref WorkerFunction
+
+  StatusFunctionName:
+    Description: For logs (/aws/lambda/<name>)
+    Value: !Ref StatusFunction
+
+  CostTrackingFunctionRoleArn:
+    Description: IAM Role ARN for Cost Tracking Functions
+    Value: !GetAtt CostTrackingFunctionRole.Arn
+  
+  GetCostsFunctionRoleArn:
+    Description: IAM Role ARN for GetCosts Function
+    Value: !GetAtt GetCostsFunctionRole.Arn

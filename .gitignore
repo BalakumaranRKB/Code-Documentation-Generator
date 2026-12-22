@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Notebooks (scratch work)
+*.ipynb
+.ipynb_checkpoints/
+
+# SAM: build output and local deploy settings
+.aws-sam/
+samconfig.toml
+
+# Secrets: never commit API keys
+env.json
+.env
+.env.*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Kept on disk, not published: write-ups, ADRs, notes and raw experiment data
+/docs/
+/results/

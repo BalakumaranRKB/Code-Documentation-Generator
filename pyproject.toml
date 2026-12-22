@@ -1,0 +1,17 @@
+[project]
+name = "code-document-generation"
+version = "0.1.0"
+description = "Serverless code documentation generator on AWS (API Gateway, Lambda, SQS, DynamoDB) with Claude, load-tested and fixed step by step"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "anthropic>=2.17.0",
+    "boto3>=1.44.19",
+]
+
+[dependency-groups]
+dev = [
+    "moto[dynamodb]>=5.1.0",
+    "pytest>=9.2.0",
+    "requests>=2.34.2",
+]
