@@ -73,12 +73,20 @@ def cache_put(cache_key, result, code_chars, request_id):
         'output_tokens': cost['output_tokens'],
         'cost_usd': Decimal(str(cost['total_cost_usd'])),
         'stop_reason': result['stop_reason'],
-        'model': prompt.MODEL,
+        'model': result.get('model', prompt.MODEL),
         'prompt_version': prompt.PROMPT_VERSION,
         'code_chars': code_chars,
         'created_at': now.isoformat(timespec='seconds'),
         'expires_at': int((now + timedelta(days=CACHE_TTL_DAYS)).timestamp()),
     }
+    if 'chunked' in result:
+        item['chunked'] = bool(result['chunked'])
+    if result.get('chunk_count') is not None:
+        item['chunk_count'] = int(result['chunk_count'])
+    for cov_field in ('total_names', 'documented_names', 'coverage'):
+        if result.get(cov_field) is not None:
+            val = result[cov_field]
+            item[cov_field] = Decimal(str(val)) if isinstance(val, float) else int(val)
     # Close enough to DynamoDB's own size rule (names + UTF-8 values); docs dominate.
     item_bytes = len(json.dumps(item, default=str).encode('utf-8'))
     if item_bytes > MAX_CACHE_ITEM_BYTES:
@@ -119,7 +127,7 @@ def cached_from(cached_item):
 
 def hit_response_body(cached_item, request_id, timestamp, cache_key):
     """Response body for a cache hit. Same shape in the sync and the submit function."""
-    return {
+    body = {
         'request_id': request_id,
         'documentation': cached_item['documentation'],
         # What THIS request cost: nothing.
@@ -131,3 +139,14 @@ def hit_response_body(cached_item, request_id, timestamp, cache_key):
         'cache_key': cache_key,
         'cached_from': cached_from(cached_item),
     }
+    if 'chunked' in cached_item:
+        body['chunked'] = bool(cached_item['chunked'])
+    if cached_item.get('chunk_count') is not None:
+        body['chunk_count'] = int(cached_item['chunk_count'])
+    if cached_item.get('total_names') is not None:
+        body['total_names'] = int(cached_item['total_names'])
+    if cached_item.get('documented_names') is not None:
+        body['documented_names'] = int(cached_item['documented_names'])
+    if cached_item.get('coverage') is not None:
+        body['coverage'] = float(cached_item['coverage'])
+    return body

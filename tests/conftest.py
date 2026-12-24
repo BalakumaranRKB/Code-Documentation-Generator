@@ -16,6 +16,7 @@ os.environ["COST_TRACKING_TABLE"] = "CodeDocCostTracking"
 os.environ["DOC_CACHE_TABLE"] = "DocCache"
 # Feature 3. The queue URL is replaced in tests/test_async.py by the fake queue's URL.
 os.environ["JOBS_TABLE"] = "Jobs"
+os.environ["DOCUMENTS_TABLE"] = "Documents"
 os.environ["JOBS_QUEUE_URL"] = "https://sqs.ap-south-1.amazonaws.com/123456789012/jobs"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))

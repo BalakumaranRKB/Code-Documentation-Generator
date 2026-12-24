@@ -79,6 +79,25 @@ Parameters:
     Description: >-
       After a transient failure the worker makes the message visible again after this x receive count
       (60 s, 120 s), instead of waiting out QueueVisibilityTimeout
+  # --- Storage & AST Chunking ---------------------------------------------------------
+  ChunkThresholdLines:
+    Type: Number
+    Default: 200
+    MinValue: 20
+    MaxValue: 10000
+    Description: Files above this line count (with valid Python AST) are split into AST-bounded chunks in the worker
+  ChunkMaxLines:
+    Type: Number
+    Default: 150
+    MinValue: 1
+    MaxValue: 2000
+    Description: Target maximum lines per AST chunk (set to 1 for 1-method-per-chunk mode)
+  MaxChunks:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    MaxValue: 500
+    Description: Safety cap on chunks per file; jobs exceeding this fail fast with TooManyChunks
 
 Resources:
   # DynamoDB Table for storing cost tracking data
@@ -142,6 +161,25 @@ Resources:
         - Key: Application
           Value: CodeDocGenerator
 
+  # Git-versioned Documents history: PK doc_key = "repo#path", SK commit = git SHA.
+  # Deleted with the stack (no DeletionPolicy: Retain).
+  DocumentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: doc_key
+          AttributeType: S
+        - AttributeName: commit
+          AttributeType: S
+      KeySchema:
+        - AttributeName: doc_key
+          KeyType: HASH
+        - AttributeName: commit
+          KeyType: RANGE
+      Tags:
+        - Key: Application
+          Value: CodeDocGenerator
   # Feature 3: messages that failed MaxReceiveCount times end up here, to be looked at by hand.
   JobsDeadLetterQueue:
     Type: AWS::SQS::Queue
@@ -297,6 +335,9 @@ Resources:
               - Effect: Allow
                 Action: sqs:SendMessage
                 Resource: !GetAtt JobsQueue.Arn
+              - Effect: Allow   # save versioned doc row on front-door cache hit when `source` is provided
+                Action: dynamodb:PutItem
+                Resource: !GetAtt DocumentsTable.Arn
 
   WorkerFunctionRole:
     Type: AWS::IAM::Role
@@ -328,6 +369,9 @@ Resources:
               - Effect: Allow
                 Action: dynamodb:PutItem
                 Resource: !GetAtt CostTrackingTable.Arn
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt DocumentsTable.Arn
               # The event source mapping polls with the function's role. ChangeMessageVisibility
               # is also used by the worker itself to schedule retries (RetryDelaySeconds).
               - Effect: Allow
@@ -372,6 +416,7 @@ Resources:
           DOC_CACHE_TABLE: !Ref DocCacheTable
           JOBS_TABLE: !Ref JobsTable
           JOBS_QUEUE_URL: !Ref JobsQueue
+          DOCUMENTS_TABLE: !Ref DocumentsTable
       Events:
         SubmitJob:
           Type: Api
@@ -400,6 +445,10 @@ Resources:
           MAX_TOKENS: !Ref WorkerMaxTokens
           MAX_RECEIVE_COUNT: !Ref MaxReceiveCount
           RETRY_DELAY_SECONDS: !Ref RetryDelaySeconds
+          DOCUMENTS_TABLE: !Ref DocumentsTable
+          CHUNK_THRESHOLD_LINES: !Ref ChunkThresholdLines
+          CHUNK_MAX_LINES: !Ref ChunkMaxLines
+          MAX_CHUNKS: !Ref MaxChunks
       Events:
         JobsQueueEvent:
           Type: SQS
@@ -487,6 +536,10 @@ Outputs:
   JobsTableName:
     Description: DynamoDB table with one item per async job
     Value: !Ref JobsTable
+
+  DocumentsTableName:
+    Description: DynamoDB table storing Git-versioned (repo#path, commit) code and documentation
+    Value: !Ref DocumentsTable
 
   SubmitFunctionName:
     Description: For logs (/aws/lambda/<name>)

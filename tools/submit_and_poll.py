@@ -1,31 +1,26 @@
-"""Client for the async API (Feature 3): submit files to POST /jobs, poll GET /jobs/{id} until done.
+"""Client for the async API (Feature 3+): submit files to POST /jobs, poll GET /jobs/{id} until done.
 
 Two phases:
   1. Submit every request, C at a time (-c). Each answer is 202 + job_id, or 200 + docs (cache hit).
   2. Poll all unfinished jobs every --poll-interval seconds until each is DONE or FAILED
-     (or --timeout passes). Polls go out P at a time (--poll-concurrency, default 2): every poll
-     is a Lambda call too, and the account's 10 concurrent Lambdas are shared with the workers.
+     (or --timeout passes). Polls go out P at a time (--poll-concurrency, default 2).
 
-One CSV row per request, same style as measure.py. Timing columns:
-  submit_ms        client: POST sent -> answer received
-  queue_wait_ms    server: SendMessage -> worker started (from the job)
-  run_ms           server: worker started -> finished (from the job)
-  server_total_ms  server: job created -> finished (exact)
-  total_ms         client: POST sent -> the poll that saw DONE/FAILED (up to one poll interval late)
+Git metadata (--repo-dir):
+  Reads `repo`, relative `path`, `commit` (HEAD SHA) and `dirty` status from git automatically
+  and sends `source = {repo, path, commit, dirty}` with each POST /jobs request so the server
+  stores a versioned record in DocumentsTable.
 
 Usage:
-    uv run tools/submit_and_poll.py --url https://XXXX.execute-api.ap-south-1.amazonaws.com/prod/jobs \\
-        --file inputs/big_5000.py --label F3-B1-5000
+    uv run tools/submit_and_poll.py --url https://XXXX.execute-api.ap-south-1.amazonaws.com/prod/jobs \
+        --file inputs/big_1000.py --label chunk-demo
 
-    # a folder: each file once; 3 submits in flight at once
-    uv run tools/submit_and_poll.py --url ... --file inputs/b4/ -c 3 --label F3-B4
-
-    # B3-style burst: all at once (needs the Lambda quota increase), keep the docs
-    uv run tools/submit_and_poll.py --url ... --file inputs/b3/ -c 50 --save-bodies results/feature3/b3_docs
+    # Document tracked Python files in a Git repo (attaches commit SHA automatically)
+    uv run tools/submit_and_poll.py --url ... --repo-dir . --file src/ -c 3 --label repo-docs
 """
 import argparse
 import csv
 import statistics
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -35,12 +30,15 @@ from pathlib import Path
 import requests
 
 FIELDS = [
-    "label", "seq", "file", "submitted_at", "job_id", "submit_status", "submit_attempts", "submit_ms",
-    "status", "cached", "attempts", "queue_wait_ms", "run_ms", "server_total_ms", "total_ms", "polls",
+    "label", "seq", "file", "repo", "path", "commit", "dirty",
+    "submitted_at", "job_id", "submit_status", "submit_attempts", "submit_ms",
+    "status", "cached", "chunked", "chunk_count", "attempts",
+    "queue_wait_ms", "run_ms", "server_total_ms", "total_ms", "polls",
     "input_tokens", "output_tokens", "cost_usd", "stop_reason", "coverage", "total_names",
     "documented_names", "code_chars", "error",
 ]
 FINAL = ("DONE", "FAILED")
+SKIP_DIRS = {".git", ".venv", "venv", "env", "ENV", ".aws-sam", "__pycache__", ".pytest_cache", "node_modules"}
 
 
 def ms_between(start_iso, end_iso):
@@ -52,12 +50,70 @@ def ms_between(start_iso, end_iso):
     return round((b - a).total_seconds() * 1000, 1)
 
 
+def inspect_git_repo(repo_dir, repo_name_override=None):
+    """Return (toplevel_path, repo_name, head_commit) for `repo_dir`, or exit cleanly on error."""
+    try:
+        toplevel_raw = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "--show-toplevel"],
+            stderr=subprocess.STDOUT, text=True,
+        ).strip()
+        commit = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            stderr=subprocess.STDOUT, text=True,
+        ).strip().lower()
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        msg = getattr(e, "output", None) or str(e)
+        sys.exit(f"Could not read git metadata from {repo_dir}: {msg.strip()}")
+
+    toplevel = Path(toplevel_raw).resolve()
+    repo_name = repo_name_override or toplevel.name
+    return toplevel, repo_name, commit
+
+
+def build_file_source(file_path, toplevel, repo_name, commit):
+    """Build the `source` dict for one file inside `toplevel`."""
+    resolved = file_path.resolve()
+    try:
+        rel_path = resolved.relative_to(toplevel).as_posix()
+    except ValueError:
+        sys.exit(f"File {file_path} is outside git repository root {toplevel}")
+
+    porcelain = subprocess.check_output(
+        ["git", "-C", str(toplevel), "status", "--porcelain", "--", rel_path],
+        stderr=subprocess.STDOUT, text=True,
+    ).strip()
+    return {
+        "repo": repo_name,
+        "path": rel_path,
+        "commit": commit,
+        "dirty": bool(porcelain),
+    }
+
+
+def collect_py_files(target, recursive=False):
+    """Collect .py files from a single file or directory (optionally recursive, skipping venv/.git)."""
+    if not target.is_dir():
+        return [target]
+    if not recursive:
+        return sorted(target.glob("*.py"))
+    found = []
+    for p in sorted(target.rglob("*.py")):
+        rel_parts = p.relative_to(target).parts
+        if any(part in SKIP_DIRS for part in rel_parts):
+            continue
+        found.append(p)
+    return found
+
+
 def fill_from_job(row, job):
     """Copy the interesting fields of a finished job (or a 200 cache-hit answer) into the row."""
     cost = job.get("cost_tracking") or {}
+    src = job.get("source") or {}
     row.update(
         status=job.get("status", ""),
         cached=job.get("cached", ""),
+        chunked=job.get("chunked", row.get("chunked", "")),
+        chunk_count=job.get("chunk_count", row.get("chunk_count", "")),
         attempts=job.get("attempts", ""),
         queue_wait_ms=job.get("queue_wait_ms", ""),
         run_ms=ms_between(job.get("started_at"), job.get("finished_at")),
@@ -70,21 +126,34 @@ def fill_from_job(row, job):
         total_names=job.get("total_names", ""),
         documented_names=job.get("documented_names", ""),
     )
+    if src:
+        row["repo"] = src.get("repo", row["repo"])
+        row["path"] = src.get("path", row["path"])
+        row["commit"] = src.get("commit", row["commit"])
+        row["dirty"] = src.get("dirty", row["dirty"])
     if job.get("error"):
         row["error"] = str(job["error"])[:300]
 
 
-def submit_one(seq, url, path, code, timeout, label, retries):
+def submit_one(seq, url, path, code, source, timeout, label, retries):
     """POST one file. Returns (row, t0, documentation-or-None). Never raises."""
     row = {k: "" for k in FIELDS}
     row.update(label=label, seq=seq, file=str(path), code_chars=len(code), polls=0,
                submitted_at=datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
+    if source:
+        row.update(repo=source["repo"], path=source["path"],
+                   commit=source["commit"], dirty=source["dirty"])
+
+    payload = {"code": code}
+    if source:
+        payload["source"] = source
+
     t0 = time.perf_counter()
     for attempt in range(retries + 1):
         row["submit_attempts"] = attempt + 1
         t_attempt = time.perf_counter()
         try:
-            resp = requests.post(url, json={"code": code}, timeout=timeout)
+            resp = requests.post(url, json=payload, timeout=timeout)
             row["submit_ms"] = round((time.perf_counter() - t_attempt) * 1000, 1)
             row["submit_status"] = resp.status_code
             try:
@@ -161,6 +230,9 @@ def summarize(rows, wall_s):
     hits = sum(1 for r in done if r["cached"] is True)
     if done:
         print(f"Cached            {hits} of {len(done)} done jobs")
+    chunked = sum(1 for r in done if r["chunked"] is True)
+    if chunked:
+        print(f"Chunked           {chunked} of {len(done)} done jobs")
     retried = [r for r in done if r["attempts"] not in ("", None) and int(r["attempts"]) > 1]
     if retried:
         print(f"Redelivered       {len(retried)} job(s) needed more than one receive")
@@ -177,7 +249,11 @@ def summarize(rows, wall_s):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", required=True, help="full POST /jobs URL (stack output JobsApiUrl)")
-    ap.add_argument("--file", required=True, help="Python file sent as 'code', or a folder of .py files")
+    ap.add_argument("--file", help="Python file sent as 'code', or a folder of .py files (defaults to --repo-dir)")
+    ap.add_argument("--repo-dir", metavar="DIR",
+                    help="Git repo directory: auto-attaches {repo, path, commit, dirty} for DocumentsTable")
+    ap.add_argument("--repo-name", help="override repository name in source.repo (default: git root folder name)")
+    ap.add_argument("--recursive", action="store_true", help="search subdirectories recursively for .py files")
     ap.add_argument("-n", "--requests", type=int,
                     help="total requests (default: 1 for a file, the number of files for a folder)")
     ap.add_argument("-c", "--concurrency", type=int, default=1, help="submits in flight at once (default 1)")
@@ -193,11 +269,20 @@ def main():
     ap.add_argument("--save-bodies", metavar="DIR", help="save each job's documentation as DIR/seqNNN_<job_id>.md")
     args = ap.parse_args()
 
-    src = Path(args.file)
-    paths = sorted(src.glob("*.py")) if src.is_dir() else [src]
+    if not args.file and not args.repo_dir:
+        ap.error("provide --file PATH and/or --repo-dir DIR")
+
+    src = Path(args.file or args.repo_dir)
+    paths = collect_py_files(src, recursive=args.recursive)
     if not paths:
         sys.exit(f"No .py files in {src}")
     codes = {p: p.read_text(encoding="utf-8") for p in paths}
+
+    sources = {p: None for p in paths}
+    if args.repo_dir:
+        toplevel, repo_name, commit = inspect_git_repo(Path(args.repo_dir), args.repo_name)
+        sources = {p: build_file_source(p, toplevel, repo_name, commit) for p in paths}
+
     n = args.requests or len(paths)
     url = args.url.rstrip("/")
     out = Path(args.out or f"results/jobs_{datetime.now():%Y%m%d_%H%M%S}.csv")
@@ -215,8 +300,14 @@ def main():
     t_start = time.perf_counter()
     rows, started = [], {}
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        futures = [pool.submit(submit_one, i + 1, url, paths[i % len(paths)], codes[paths[i % len(paths)]],
-                               args.http_timeout, args.label, args.submit_retries) for i in range(n)]
+        futures = [
+            pool.submit(
+                submit_one, i + 1, url, paths[i % len(paths)],
+                codes[paths[i % len(paths)]], sources[paths[i % len(paths)]],
+                args.http_timeout, args.label, args.submit_retries,
+            )
+            for i in range(n)
+        ]
         for fut in as_completed(futures):
             row, t0, documentation = fut.result()
             rows.append(row)

@@ -9,9 +9,10 @@ from web import respond
 
 # Fields a client may see. Everything else in the item (expires_at, ...) is internal.
 PUBLIC_FIELDS = [
-    'job_id', 'status', 'created_at', 'updated_at', 'started_at', 'finished_at',
+    'job_id', 'status', 'source', 'created_at', 'updated_at', 'started_at', 'finished_at',
     'attempts', 'queue_wait_ms', 'cache_key', 'cached', 'cached_from', 'model', 'stop_reason',
-    'truncated', 'cost_tracking', 'total_names', 'documented_names', 'coverage',
+    'truncated', 'chunked', 'chunk_count', 'pieces_done', 'pieces_total', 'piece_cache_hits',
+    'cost_tracking', 'total_names', 'documented_names', 'coverage',
     'error', 'error_type', 'error_status_code', 'documentation',
 ]
 

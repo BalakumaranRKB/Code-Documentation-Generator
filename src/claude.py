@@ -74,7 +74,7 @@ def call_claude(prompt_text, request_id):
         raise
 
 
-def generate_documentation(python_code, request_id, cache_key=None):
+def generate_documentation(python_code, request_id, cache_key=None, prompt_text=None):
     """Generate documentation for Python code using Claude API.
 
     Never raises. Returns {'success': True, documentation, cost_tracking, stop_reason, model}
@@ -82,7 +82,8 @@ def generate_documentation(python_code, request_id, cache_key=None):
     there was no HTTP answer (timeout, dropped connection): the worker uses it to decide
     whether a failure is worth retrying.
     """
-    prompt_text = prompt.build_prompt(python_code)
+    if prompt_text is None:
+        prompt_text = prompt.build_prompt(python_code)
 
     log("claude_call_start", request_id=request_id, model=prompt.MODEL,
         code_chars=len(python_code), max_tokens=MAX_TOKENS, max_retries=MAX_RETRIES,

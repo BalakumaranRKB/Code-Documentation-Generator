@@ -15,7 +15,9 @@ from datetime import datetime
 import boto3
 
 import jobs
+import prompt
 from cache import cache_get, hit_response_body
+from documents import put_document, validate_source
 from jsonlog import log, ms_since
 from prompt import make_cache_key
 from web import parse_body, respond
@@ -47,6 +49,17 @@ def handle_submit(event, job_id, timestamp, meta):
             error_type="InvalidCode", error="Field 'code' must be a string")
         return respond(400, {'error': "Field 'code' must be a string"})
 
+    try:
+        source = validate_source(body.get('source'))
+    except ValueError as e:
+        log("error", level="WARNING", request_id=job_id, stage="validate",
+            error_type="InvalidSource", error=str(e))
+        return respond(400, {'error': str(e)})
+    if source:
+        meta['repo'] = source['repo']
+        meta['path'] = source['path']
+        meta['commit'] = source['commit']
+
     # Bytes, not characters: 'é' is 2 bytes, '→' is 3.
     code_bytes = len(code.encode('utf-8'))
     meta['code_bytes'] = code_bytes
@@ -63,9 +76,29 @@ def handle_submit(event, job_id, timestamp, meta):
         meta['cached'] = True
         log("cache_hit", request_id=job_id, cache_key=cache_key,
             saved_cost_usd=float(cached_item.get('cost_usd', 0)))
-        body = hit_response_body(cached_item, job_id, timestamp, cache_key)
-        body['status'] = jobs.DONE
-        return respond(200, body, indent=2)
+        resp_body = hit_response_body(cached_item, job_id, timestamp, cache_key)
+        resp_body['status'] = jobs.DONE
+        if source:
+            resp_body['source'] = source
+            cov_info = {k: cached_item[k] for k in ('total_names', 'documented_names', 'coverage')
+                        if k in cached_item}
+            put_document(
+                source,
+                code=code,
+                documentation=cached_item['documentation'],
+                job_id=job_id,
+                cache_key=cache_key,
+                model=cached_item.get('model', prompt.MODEL),
+                prompt_version=cached_item.get('prompt_version', prompt.PROMPT_VERSION),
+                cost_tracking=resp_body['cost_tracking'],
+                stop_reason=cached_item.get('stop_reason'),
+                cached=True,
+                coverage_info=cov_info or None,
+                chunked=bool(cached_item.get('chunked', False)),
+                chunk_count=cached_item.get('chunk_count'),
+                request_id=job_id,
+            )
+        return respond(200, resp_body, indent=2)
     meta['cached'] = False
 
     # ensure_ascii=False: keep 'é' as 2 UTF-8 bytes instead of the 6-byte escape é.
@@ -79,7 +112,7 @@ def handle_submit(event, job_id, timestamp, meta):
         return respond(413, {'error': f'Code too large for the queue ({message_bytes:,} bytes as a message)'})
 
     # Job row first, then the message: the worker must always find the row.
-    jobs.create_job(job_id, cache_key, code_bytes)
+    jobs.create_job(job_id, cache_key, code_bytes, source=source)
     t0 = time.perf_counter()
     try:
         sqs.send_message(QueueUrl=QUEUE_URL, MessageBody=message)
@@ -92,13 +125,16 @@ def handle_submit(event, job_id, timestamp, meta):
 
     log("job_submitted", request_id=job_id, job_id=job_id, cache_key=cache_key,
         code_bytes=code_bytes, message_bytes=message_bytes, send_ms=ms_since(t0))
-    return respond(202, {
+    accepted = {
         'job_id': job_id,
         'status': jobs.QUEUED,
         'cache_key': cache_key,
         'status_path': f'/jobs/{job_id}',
         'timestamp': timestamp,
-    })
+    }
+    if source:
+        accepted['source'] = source
+    return respond(202, accepted)
 
 
 def handler(event, context):

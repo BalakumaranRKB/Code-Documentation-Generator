@@ -21,6 +21,7 @@ from moto import mock_aws
 import cache as cache_mod
 import claude
 import costs as costs_mod
+import documents as documents_mod
 import jobs
 import jsonlog
 import status
@@ -76,6 +77,7 @@ def aws(monkeypatch):
         cache = table("DocCache", ("cache_key", "HASH"))
         costs = table("CodeDocCostTracking", ("request_id", "HASH"), ("timestamp", "RANGE"))
         job_table = table("Jobs", ("job_id", "HASH"))
+        docs_table = table("Documents", ("doc_key", "HASH"), ("commit", "RANGE"))
 
         sqs = boto3.client("sqs", region_name=REGION)
         dlq_url = sqs.create_queue(QueueName="jobs-dlq")["QueueUrl"]
@@ -89,6 +91,7 @@ def aws(monkeypatch):
         monkeypatch.setattr(cache_mod, "cache_table", cache)
         monkeypatch.setattr(costs_mod, "table", costs)
         monkeypatch.setattr(jobs, "jobs_table", job_table)
+        monkeypatch.setattr(documents_mod, "documents_table", docs_table)
         monkeypatch.setattr(submit, "sqs", sqs)
         monkeypatch.setattr(worker, "sqs", sqs)
         monkeypatch.setattr(submit, "QUEUE_URL", queue_url)
@@ -101,8 +104,8 @@ def aws(monkeypatch):
         logs = []
         monkeypatch.setattr(jsonlog, "capture", logs)
 
-        yield SimpleNamespace(cache=cache, costs=costs, jobs=job_table, sqs=sqs, queue_url=queue_url,
-                              dlq_url=dlq_url, claude=fake, logs=logs)
+        yield SimpleNamespace(cache=cache, costs=costs, jobs=job_table, documents=docs_table,
+                              sqs=sqs, queue_url=queue_url, dlq_url=dlq_url, claude=fake, logs=logs)
 
 
 # --- helpers: play API Gateway and the event source mapping ---------------------

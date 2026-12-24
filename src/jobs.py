@@ -34,7 +34,7 @@ def to_dynamo(value):
     return json.loads(json.dumps(value, default=str), parse_float=Decimal)
 
 
-def create_job(job_id, cache_key, code_bytes):
+def create_job(job_id, cache_key, code_bytes, source=None):
     """Put a new job with status QUEUED. Fails if the job_id already exists."""
     now = datetime.now(timezone.utc)
     item = {
@@ -47,6 +47,8 @@ def create_job(job_id, cache_key, code_bytes):
         'updated_at': now.isoformat(timespec='milliseconds'),
         'expires_at': int((now + timedelta(days=JOB_TTL_DAYS)).timestamp()),
     }
+    if source is not None:
+        item['source'] = source
     jobs_table.put_item(Item=item, ConditionExpression='attribute_not_exists(job_id)')
     return item
 
@@ -106,3 +108,17 @@ def mark_failed(job_id, error, error_type, status_code=None, attempts=None):
     if attempts is not None:
         fields['attempts'] = attempts
     return _update(job_id, FAILED, (QUEUED, RUNNING), fields)
+
+
+def update_progress(job_id, pieces_done, pieces_total):
+    """Update chunk progress while RUNNING. Fails open so progress updates never abort a job."""
+    if not jobs_table:
+        return False
+    try:
+        return _update(job_id, RUNNING, (RUNNING,), {
+            'chunked': True,
+            'pieces_done': int(pieces_done),
+            'pieces_total': int(pieces_total),
+        })
+    except Exception:
+        return False

@@ -205,6 +205,7 @@ def test_existing_key_is_not_overwritten(env):
 # --- 6: prompt version bump forces a miss -----------------------------------
 
 def test_prompt_version_bump_forces_a_miss(env, monkeypatch):
+    monkeypatch.setattr(prompt, "PROMPT_VERSION", "v1")
     _, v1 = call(CODE)
     monkeypatch.setattr(prompt, "PROMPT_VERSION", "v2")
     _, v2 = call(CODE)
