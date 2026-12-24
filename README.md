@@ -45,7 +45,9 @@ Four experiments, each aimed at a different way a real user could stress the ser
 |---|---|---|---|---|
 | **1. Cache** | Repeats pay full price (B2); answers vary | DynamoDB table keyed on `sha256(code) + model + prompt version`; first answer wins | B2: **$0.124 → $0.012** for 10 requests, hits in ~5 ms inside Lambda, all 10 answers identical. A 504'd answer is saved, so a retry gets it free | First requests still hit the 29 s wall; simultaneous first requests all pay |
 | **2. Retries** | Transient errors (429, 529, 5xx) | Replaced a hand-written retry loop with the Anthropic SDK's retries, a per-attempt timeout, and one log line per failed attempt | Less code, same behaviour, retries now visible in logs. **No rate-limit error was ever observed** (Phase 1, and 0 in the 101 Feature 3 jobs checked in the logs), so the retries never actually fired | Bursts: B3 showed the problem was concurrency, not errors |
-| **3. Async queue** | The 29 s wall, paying for nothing, no load control, slow batches | `POST /jobs` returns a ticket (`202 + job_id`) in 1–4 s; an SQS queue feeds a worker Lambda capped at **N at once** (`MaximumConcurrency`); results go to a Jobs table; `GET /jobs/{id}` fetches them; a dead-letter queue catches messages that fail 3 times | **B1:** 5,000 lines done in 40 s, 15,000 lines in 47 s, no 504. **B3:** 50 of 50. **B4:** 3.4 min, 0 failures. **0** rate-limit errors at 10 workers. Every paid answer delivered | Big-file docs are incomplete (below) |
+| **3. Async queue** | The 29 s wall, paying for nothing, no load control, slow batches | `POST /jobs` returns a ticket (`202 + job_id`) in 1–4 s; an SQS queue feeds a worker Lambda capped at **N at once** (`MaximumConcurrency`); results go to a Jobs table; `GET /jobs/{id}` fetches them; a dead-letter queue catches messages that fail 3 times | **B1:** 5,000 lines done in 40 s, 15,000 lines in 47 s, no 504. **B3:** 50 of 50. **B4:** 3.4 min, 0 failures. **0** rate-limit errors at 10 workers. Every paid answer delivered | Big-file docs were overviews (~10% coverage) |
+| **4. Versioned storage** | No durable history of docs per file and Git commit | DynamoDB `Documents` table (`PK = repo#path`, `SK = commit`); optional `source = {repo, path, commit, dirty}` on `POST /jobs` (populated automatically by `--repo-dir`); written on worker completion and `$0` cache hits; drops `code` (`code_stored: false`) above 350 KB | Querying one `doc_key` lists every documented commit of that file (code + Markdown + cost + coverage), including `$0` repeat commits | Files whose docs alone exceed ~350 KB still need S3 |
+| **5. AST chunking** | Single Claude calls summarise big files (~10% of functions covered at 5,000 lines) | Worker splits files `> 200` lines along `ast` function/class boundaries into `≤ 150`-line pieces (splitting oversized classes by method with class header + `__init__` context) + 1 AST-skeleton overview call (`PROMPT_VERSION = v2`); each piece cached in `DocCache`; Lambda time guard pauses and resumes from cache | **100% function coverage** in end-to-end tests (`big_1000.py` → 7 balanced pieces of 129–148 lines); editing 1 function re-documents only its piece + $0 cached siblings; Day-2 whole-file repeats still hit at `submit` (`200`, `$0`) | Assembled docs capped at ~350 KB (~2,500–3,000 lines) and `MaxChunks` (60) until S3 + queue fan-out |
 
 Feature 3 also needed the **AWS Lambda concurrency quota raised from 10 to 1,000** (a support request). The queue protects Claude
 from a burst, but the submit Lambda in front of it still counts against the account's limit.
@@ -66,9 +68,9 @@ Same files and scripts as Phase 1. v1 = cache + retries + async queue (the code 
 | B4: 50-file batch | **22.8 min, 52% failed** | **3.4 min, 0 failed**, 10 workers | 6.7× faster |
 | Paid answers never delivered | 91% of B1's spend; every 504 billed | none | Fixed |
 | Rate-limit errors (429/529) | never reached (AWS throttled first) | 0 in 101 jobs checked, at up to 10 workers | Under control |
-| Big-file completeness | 5,000 lines: incomplete (by inspection) | 5,000 lines: 10% of functions; 15,000: 11% | **Open** (needs chunking) |
-| Lines of application code¹ | 147 | 713 (sync path kept) + 78 tests | ~5× |
-| AWS resources in the stack | 11 | 24 | +13 |
+| Big-file completeness | 5,000 lines: incomplete (by inspection) | v1 single call: 10–11% at 5K–15K lines; **v2 AST chunking**: 100% coverage on chunked modules up to the ~350 KB DynamoDB doc ceiling (~2,500–3,000 lines) | Fixed up to ~3K lines (S3 needed beyond) |
+| Lines of application code¹ | 147 | 1,508 (sync path kept + storage + AST chunker) + 97 tests | ~10× |
+| AWS resources in the stack | 11 | 25 | +14 |
 | Idle cost per month | ~$0 | ~$0 (everything is pay-per-use) | Same |
 
 ¹ Non-blank lines that aren't comments or docstrings, excluding the unchanged `get_costs.py`.
@@ -82,13 +84,15 @@ flowchart LR
     AG --> S[Submit Lambda]
     AG --> ST[Status Lambda]
     S -->|1. cache check: hit = 200 + docs| DC[(DocCache)]
+    S -.->|hit + source| DT[(Documents table)]
     S -->|2. job QUEUED| J[(Jobs table)]
     S -->|3. SendMessage, then 202 + job_id| Q[[SQS queue]]
     Q -->|at most N workers at once| W[Worker Lambda]
     Q -.->|after 3 failed deliveries| DLQ[[Dead-letter queue]]
-    W -->|messages.create, SDK retries| A[Claude API]
-    W -->|DONE + docs| J
-    W -->|complete answers| DC
+    W -->|single call or AST chunks + SDK retries| A[Claude API]
+    W -->|DONE + stitched docs| J
+    W -->|piece + whole-file entries| DC
+    W -.->|repo#path + commit| DT
     W --> CT[(Cost table)]
     ST --> J
 ```
@@ -107,13 +111,14 @@ The original sync route `POST /generate-docs` is still deployed next to it, for 
 | **Short retry delays** (60 s, 120 s, then to the dead-letter queue at once) | A failed message otherwise waits the full visibility timeout (1 h) before each retry | **Default behaviour**: hour-long retries; a bad message would take hours to reach the DLQ | Worker needs permission to change message visibility |
 | **Workers on Lambda** | Jobs take 14–47 s; traffic is bursty and mostly idle | **ECS/Fargate**: hourly cost while idle, plus images, networking and autoscaling | 15-minute limit per job; ~4–5 s cold starts |
 | **Clients poll** `GET /jobs/{id}` | Clients are scripts and `curl` | **WebSockets / webhooks**: connection tables or a public client endpoint | Results arrive 2–25 s after they're ready |
-| **Chunking big files: needed, deferred** | 10–11% of functions documented at 5,000/15,000 lines, although the output limit was never reached | **A higher `max_tokens`**: the model summarises well below the limit | Big files get an overview until chunking is built |
+| **Git-versioned `Documents` table** (`PK = repo#path`, `SK = commit`) | Keep a queryable per-commit history of code + docs (`--repo-dir` reads Git automatically), including `$0` cache hits | **Storing history in `Jobs`**: `Jobs` is keyed by random `job_id` with a 7-day TTL and never holds code. **Always storing code**: hits 400 KB on huge files (we drop `code` and flag `code_stored: false` above 350 KB) | Deleted with the stack (`sam delete`); rows limited to ~350 KB |
+| **AST-boundary chunking inside the worker** (`> 200` lines → `≤ 150`-line pieces + 1 skeleton overview, `PROMPT_VERSION = v2`) | Single calls stopped at ~4,500 output tokens (`end_turn`, 10–11% coverage on big files), while `≤ 165`-line files hit 100% coverage in B4 | **Paragraph/line splitting**: cuts functions mid-body and shifts all cache keys. **1 call per method**: ~198 sequential calls on a 2,000-line file risks Lambda's 15-min timeout. **Parallel threads in worker**: multiplies `MaxConcurrency` and defeats rate-limit control | Per-piece keys in `DocCache` let 1 edited method re-run 1 chunk and let timeouts resume; capped at `MaxChunks` (60) and ~350 KB assembled docs |
 
 ## 6. What's still open (what breaks next)
 
-1. **Big files get an overview, not complete docs.** One Claude call settles on ~2,000–5,000 output tokens whatever the file
-   size; for 275 functions it documents ~28. Raising the output limit didn't help (it was never reached). Fix: **chunking** (split
-   by function/class, document each piece, join). Designed, not built; complete docs would also cost 5–8× more.
+1. **Ultra-large files (> ~2,500–3,000 lines) hit DynamoDB's 400 KB item ceiling.** AST chunking produces complete reference docs
+   for multi-hundred to ~2,500-line modules, but complete docs for a 15,000-line file (~800 functions) exceed `MAX_JOB_DOC_BYTES`
+   (350 KB) and `MaxChunks` (60). Next step for massive files: store assembled docs in **S3** and fan chunks out through SQS.
 2. **No authentication.** Anyone with the URL can spend credits, and with the quota at 1,000 the sync route has no cap at all.
    Guard for now: the Anthropic spend limit and `sam delete` after every session.
 3. **Where Anthropic's rate limit actually is** is unmeasured above 10 workers (budget).
@@ -138,10 +143,10 @@ The original sync route `POST /generate-docs` is still deployed next to it, for 
 
 | Path | What |
 |---|---|
-| `src/` | The Lambda code. `submit.py`, `worker.py`, `status.py` (async path); `app.py` (original sync route, kept for comparisons); `get_costs.py` (`/costs`); shared modules: `prompt.py`, `cache.py`, `claude.py`, `jobs.py`, `costs.py`, `doc_coverage.py`, `web.py`, `jsonlog.py` |
-| `template.yaml` | Everything deployed (SAM): API, 5 functions, 3 tables, queue + dead-letter queue, roles, parameters |
-| `tests/` | 78 unit tests (moto fakes DynamoDB and SQS; Claude is faked); no AWS account or API key needed |
-| `tools/` | `submit_and_poll.py` (async client used for the experiments), `measure.py` (sync client), `make_big_file.py` (deterministic test inputs), `queries.md` (CloudWatch Logs Insights queries) |
+| `src/` | The Lambda code. `submit.py`, `worker.py`, `status.py` (async path); `app.py` (original sync route, kept for comparisons); `get_costs.py` (`/costs`); shared modules: `prompt.py`, `cache.py`, `claude.py`, `jobs.py`, `documents.py`, `splitter.py`, `costs.py`, `doc_coverage.py`, `web.py`, `jsonlog.py` |
+| `template.yaml` | Everything deployed (SAM): API, 5 functions, 4 tables (`CostTracking`, `DocCache`, `Jobs`, `Documents`), queue + dead-letter queue, roles, parameters |
+| `tests/` | 97 unit & integration tests (moto fakes DynamoDB and SQS; Claude is faked); no AWS account or API key needed |
+| `tools/` | `submit_and_poll.py` (async client with `--repo-dir` Git metadata auto-detection), `measure.py` (sync client), `make_big_file.py` (deterministic test inputs), `queries.md` (CloudWatch Logs Insights queries) |
 | `inputs/` | The test files: `b1/` (5,000 and 15,000 lines), `b3/`, `b4/` (50 files each), `big_*.py` |
 | `v0/` | The original baseline, unchanged |
 | `.github/workflows/tests.yml` | CI: runs the tests and lints the template on every push |
@@ -162,9 +167,17 @@ read -s ANTHROPIC_API_KEY; export ANTHROPIC_API_KEY       # keeps the key out of
 sam build
 sam deploy --stack-name code-doc-generator --region ap-south-1 --resolve-s3 --capabilities CAPABILITY_IAM \
   --parameter-overrides AnthropicApiKey="$ANTHROPIC_API_KEY"   # add MaxConcurrency=10 to raise the worker cap
-uv run tools/submit_and_poll.py --url <JobsApiUrl output> --file inputs/race.py
+
+# 1. Single small file + automatic Git commit metadata -> writes to DocumentsTable (repo#path, commit)
+uv run tools/submit_and_poll.py --url <JobsApiUrl output> --repo-dir . --file src/web.py --label git-storage-demo
+
+# 2. Large 1,000-line file -> AST-chunked in the worker (7 pieces + overview, ~100% coverage); repeat run = 200 cache hit ($0)
+uv run tools/submit_and_poll.py --url <JobsApiUrl output> --file inputs/big_1000.py --label chunking-demo
+
 sam delete --stack-name code-doc-generator --region ap-south-1   # always, at the end: the API has no auth
 ```
+
+To inspect versioned history in the AWS Console before `sam delete`: open **DynamoDB → Tables → `<DocumentsTableName output>` → Explore table items**, and query partition key `doc_key` (e.g. `Code_Document_Generation#src/web.py`) to see every documented commit.
 
 **Generate test inputs** (free, no AWS). `tools/make_big_file.py` writes realistic Python files (functions and classes with
 real bodies, type hints and docstrings). Output is deterministic: the same `--seed` always gives the same file.
